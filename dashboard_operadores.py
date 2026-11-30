@@ -63,8 +63,9 @@ REGULAR_META_OPERATORS = set(DASHBOARD_CONFIG["regular_meta_operators"])
 # Meta so existe para estes operadores; a lista fica no dashboard_config.json.
 ACTIVE_META_OPERATORS = set(SPECIAL_OPERATOR_GOALS) | REGULAR_META_OPERATORS
 DEFAULT_RESULT_MONTH = str(DASHBOARD_CONFIG.get("preferred_result_month", "")).strip().upper()
-GOAL_FALLBACK_SOURCE_MONTH = "OUTUBRO"
-GOAL_FALLBACK_TARGET_MONTH = "NOVEMBRO"
+# Provisorio: dezembro herda a meta de novembro ate a meta de dezembro ser informada.
+GOAL_FALLBACK_SOURCE_MONTH = "NOVEMBRO"
+GOAL_FALLBACK_TARGET_MONTH = "DEZEMBRO"
 MIN_PERFIL_CONTRATOS = 20
 MINIMUM_SCORE_BASE = DASHBOARD_CONFIG["minimum_score_base"]
 OPERATIONAL_BUSINESS_DAY_TOTALS = {
