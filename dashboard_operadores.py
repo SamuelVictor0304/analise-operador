@@ -60,12 +60,32 @@ SPECIAL_OPERATOR_GOALS = {
 }
 REGULAR_OPERATOR_GOAL = float(DASHBOARD_CONFIG["regular_operator_goal"])
 REGULAR_META_OPERATORS = set(DASHBOARD_CONFIG["regular_meta_operators"])
-# Meta so existe para estes operadores; a lista fica no dashboard_config.json.
-ACTIVE_META_OPERATORS = set(SPECIAL_OPERATOR_GOALS) | REGULAR_META_OPERATORS
+# Metas individuais por mes (monthly_operator_goals no config). Mes sem entrada usa as metas padrao acima.
+MONTHLY_OPERATOR_GOALS = {}
+for _month, _plan in DASHBOARD_CONFIG.get("monthly_operator_goals", {}).items():
+    MONTHLY_OPERATOR_GOALS[str(_month).strip().upper()] = {
+        "special": {
+            str(operator): float(goal)
+            for operator, goal in _plan.get("special_operator_goals", DASHBOARD_CONFIG["special_operator_goals"]).items()
+        },
+        "regular_goal": float(_plan.get("regular_operator_goal", REGULAR_OPERATOR_GOAL)),
+        "regular": set(_plan.get("regular_meta_operators", REGULAR_META_OPERATORS)),
+    }
+DEFAULT_OPERATOR_GOAL_PLAN = {
+    "special": SPECIAL_OPERATOR_GOALS,
+    "regular_goal": REGULAR_OPERATOR_GOAL,
+    "regular": REGULAR_META_OPERATORS,
+}
 DEFAULT_RESULT_MONTH = str(DASHBOARD_CONFIG.get("preferred_result_month", "")).strip().upper()
-# Provisorio: dezembro herda a meta de novembro ate a meta de dezembro ser informada.
+# Mes sem meta na aba METAS herda a meta do mes de origem (so se nao houver override no config).
 GOAL_FALLBACK_SOURCE_MONTH = "NOVEMBRO"
 GOAL_FALLBACK_TARGET_MONTH = "DEZEMBRO"
+# Metas regionais informadas fora da planilha (ex.: comunicado do cliente), por mes.
+# So valem quando a meta da aba METAS daquele mes/regiao estiver vazia ou zerada.
+REGION_GOAL_OVERRIDES = {
+    str(month).strip().upper(): {str(region).strip().upper(): float(goal) for region, goal in goals.items()}
+    for month, goals in DASHBOARD_CONFIG.get("region_goal_overrides", {}).items()
+}
 MIN_PERFIL_CONTRATOS = 20
 MINIMUM_SCORE_BASE = DASHBOARD_CONFIG["minimum_score_base"]
 OPERATIONAL_BUSINESS_DAY_TOTALS = {
@@ -650,12 +670,35 @@ def build_monthly_break_goal_analysis(resultados, months=None):
     return monthly.sort_values("MES_NUM", na_position="last").reset_index(drop=True)
 
 
-def operator_goal_series(operadores, meses_count):
+def operator_goal_plan(month):
+    month_key = normalize_month_key(month)
+    for configured_month, plan in MONTHLY_OPERATOR_GOALS.items():
+        if normalize_month_key(configured_month) == month_key:
+            return plan
+    return DEFAULT_OPERATOR_GOAL_PLAN
+
+
+def operator_goal_plans(months):
+    keys = list(dict.fromkeys(normalize_month_key(mes) for mes in months if normalize_month_key(mes)))
+    return [operator_goal_plan(mes) for mes in keys] or [DEFAULT_OPERATOR_GOAL_PLAN]
+
+
+def active_meta_operators(months):
+    operators = set()
+    for plan in operator_goal_plans(months):
+        operators |= set(plan["special"]) | plan["regular"]
+    return operators
+
+
+def operator_goal_series(operadores, months):
+    """Soma a meta individual de cada operador nos meses informados (cada mes usa o seu plano de metas)."""
     operadores = operadores.astype(object).fillna("")
-    base_goal = operadores.map(SPECIAL_OPERATOR_GOALS)
-    base_goal = base_goal.where(~operadores.isin(REGULAR_META_OPERATORS), REGULAR_OPERATOR_GOAL)
-    base_goal = base_goal.fillna(0)
-    return pd.Series(base_goal * meses_count, index=operadores.index)
+    total = pd.Series(0.0, index=operadores.index)
+    for plan in operator_goal_plans(months):
+        goal = operadores.map(plan["special"])
+        goal = goal.where(~operadores.isin(plan["regular"]), plan["regular_goal"])
+        total = total + goal.fillna(0).astype(float)
+    return total
 
 
 @st.cache_data(show_spinner=False)
@@ -734,6 +777,10 @@ def load_office_goals(data_version):
         if target_col is not None:
             goals[normalize_month_key(month)] = pd.to_numeric(total_row.iloc[target_col], errors="coerce")
     goals = {k: float(v) for k, v in goals.items() if pd.notna(v)}
+    for month, region_goals in REGION_GOAL_OVERRIDES.items():
+        month_key = normalize_month_key(month)
+        if goals.get(month_key, 0) <= 0 and region_goals:
+            goals[month_key] = sum(region_goals.values())
     return carry_over_month_goal(goals)
 
 
@@ -831,6 +878,11 @@ def load_region_goals(data_version):
     df = pd.DataFrame(rows)
     if df.empty:
         return df
+    # Meta regional informada no config preenche o mes que estiver zerado na aba METAS.
+    for month, region_goals in REGION_GOAL_OVERRIDES.items():
+        override_map = {normalize_month_key(region): goal for region, goal in region_goals.items()}
+        override_mask = df["MES_RESULTADO"].map(normalize_month_key).eq(normalize_month_key(month)) & df["meta_regiao"].le(0)
+        df.loc[override_mask, "meta_regiao"] = df.loc[override_mask, "REGIAO_KEY"].map(override_map).fillna(0)
     # Mes sem meta regional cadastrada herda a meta do mes de referencia.
     source_goals = df[df["MES_RESULTADO"].eq(GOAL_FALLBACK_SOURCE_MONTH)].set_index("REGIAO_KEY")["meta_regiao"]
     target_mask = df["MES_RESULTADO"].eq(GOAL_FALLBACK_TARGET_MONTH) & df["meta_regiao"].le(0)
@@ -1047,7 +1099,9 @@ def region_meta_map(region_df, title):
 
 def build_meta_analysis(operador_df, resultados, operadores_scope=None):
     colaboradores = load_collaborators()
-    missing_negotiators = ACTIVE_META_OPERATORS - set(colaboradores["OPERADOR"].dropna())
+    meses = selected_months(resultados)
+    meta_operators = active_meta_operators(meses)
+    missing_negotiators = meta_operators - set(colaboradores["OPERADOR"].dropna())
     if missing_negotiators:
         colaboradores = pd.concat(
             [
@@ -1065,12 +1119,10 @@ def build_meta_analysis(operador_df, resultados, operadores_scope=None):
         )
     if operadores_scope:
         colaboradores = colaboradores[colaboradores["OPERADOR"].isin(operadores_scope)].copy()
-    meses = selected_months(resultados)
-    meses_count = max(len(meses), 1)
     meta_geral = office_goal_for_months(meses)
 
     operadores_base = colaboradores[["OPERADOR"]].drop_duplicates()
-    operadores_base = operadores_base[operadores_base["OPERADOR"].isin(ACTIVE_META_OPERATORS)].copy()
+    operadores_base = operadores_base[operadores_base["OPERADOR"].isin(meta_operators)].copy()
     df = operadores_base.merge(operador_df, on="OPERADOR", how="left")
     df = df.merge(colaboradores, on="OPERADOR", how="left")
     metric_cols = [
@@ -1110,7 +1162,7 @@ def build_meta_analysis(operador_df, resultados, operadores_scope=None):
     df["base_colaborador"] = df["base_colaborador"].fillna("Fora da base")
     df["cargo_colaborador"] = df["cargo_colaborador"].fillna("Não localizado")
 
-    df["meta_individual"] = operator_goal_series(df["OPERADOR"], meses_count)
+    df["meta_individual"] = operator_goal_series(df["OPERADOR"], meses)
     df["meta_geral_escritorio"] = meta_geral
     df["pct_quebra"] = safe_div(df["valor_quebra"], df["meta_individual"])
     df["atingimento_meta_individual"] = safe_div(df["valor_pago"], df["meta_individual"])
@@ -1850,7 +1902,7 @@ def aggregate_operator(eventos, resultados):
     df["tx_pagamento_cpc"] = safe_div(df["pagamentos"], df["cpcs"])
     df["tx_sem_pagamento"] = safe_div(df["acordos_sem_pagamento"], df["acordos"])
     df["valor_quebra"] = df["valor_nao_pagou"]
-    df["meta_individual"] = operator_goal_series(df["OPERADOR"], selected_months_count(resultados))
+    df["meta_individual"] = operator_goal_series(df["OPERADOR"], selected_months(resultados))
     df["pct_quebra"] = safe_div(df["valor_quebra"], df["meta_individual"])
     df["recuperacao"] = safe_div(df["valor_pago"], df["valor_negociado"])
     minimum_clients = int(MINIMUM_SCORE_BASE.get("clientes", 10))
@@ -1928,7 +1980,7 @@ def aggregate_cpc_operator(eventos, resultados):
     df["efetividade_pagamento"] = safe_div(df["pagamentos"], df["pagamentos"] + df["acordos_nao_pagou"])
     df["tx_acordo_sem_pagamento"] = safe_div(df["acordos_sem_pagamento"], df["acordos"])
     df["valor_quebra"] = df["valor_nao_pagou"]
-    df["meta_individual"] = operator_goal_series(df["OPERADOR"], selected_months_count(resultados))
+    df["meta_individual"] = operator_goal_series(df["OPERADOR"], selected_months(resultados))
     df["pct_quebra"] = safe_div(df["valor_quebra"], df["meta_individual"])
     df["recuperacao"] = safe_div(df["valor_pago"], df["valor_negociado"])
     df["quartil_cpc_acordo"] = quartile_label(df["tx_cpc_unico_acordo"], min_series=df["cpcs_unicos"], min_value=3)
@@ -2564,7 +2616,8 @@ def meta_gauge(
     gap = max(target - value, 0)
     progress = min(max(value / target, 0), 1)
     pct_target = value / target if target else 0
-    clock_status = "Dentro" if value >= clock_target else "Abaixo"
+    pos_paid_target_pct = pos_paid_value / target if target else 0
+    clock_status ="Dentro" if value >= clock_target else "Abaixo"
     clock_status_color = "#9ee7ef" if value >= clock_target else "#fbbf24"
     color = meta_progress_color(pct_target)
     open_today_rows = open_today_rows if open_today_rows is not None else pd.DataFrame()
@@ -2751,6 +2804,7 @@ def meta_gauge(
                         <div class="meta-panel__value">{escape(money_fmt(avg_paid_ticket))}</div>
                         <div class="meta-panel__subvalue">Pos retomada: {escape(pct_fmt(pos_paid_value_pct))} do recebido</div>
                         <div class="meta-panel__subvalue">{escape(money_fmt(pos_paid_value))} | {escape(pct_fmt(pos_paid_count_pct))} dos acordos</div>
+                        <div class="meta-panel__subvalue">Pos retomada: {escape(pct_fmt(pos_paid_target_pct))} da meta</div>
                     </div>
                     <div class="meta-panel__card meta-panel__card--wide">
                         <div class="meta-panel__card-title">Hoje</div>
@@ -4357,7 +4411,7 @@ if selected_view == "Faixa de Atraso":
     best_faixa["tx_pagamento"] = safe_div(best_faixa["pagamentos"], best_faixa["acordos"])
     best_faixa["efetividade_pagamento"] = safe_div(best_faixa["pagamentos"], best_faixa["pagamentos"] + best_faixa["acordos_nao_pagou"])
     best_faixa["valor_quebra"] = best_faixa["valor_nao_pagou"]
-    best_faixa["meta_individual"] = operator_goal_series(best_faixa["OPERADOR"], selected_months_count(resultados_faixa))
+    best_faixa["meta_individual"] = operator_goal_series(best_faixa["OPERADOR"], selected_months(resultados_faixa))
     best_faixa["pct_quebra"] = safe_div(best_faixa["valor_quebra"], best_faixa["meta_individual"])
     best_faixa = best_faixa.sort_values(["FAIXA_ATRASO", "valor_pago", "tx_pagamento"], ascending=[True, False, False]).groupby("FAIXA_ATRASO", observed=True).head(1)
     st.subheader("Melhor operador por faixa")
@@ -4458,7 +4512,7 @@ if selected_view == "DPD":
     best_segmento["tx_pagamento"] = safe_div(best_segmento["pagamentos"], best_segmento["acordos"])
     best_segmento["efetividade_pagamento"] = safe_div(best_segmento["pagamentos"], best_segmento["pagamentos"] + best_segmento["acordos_nao_pagou"])
     best_segmento["valor_quebra"] = best_segmento["valor_nao_pagou"]
-    best_segmento["meta_individual"] = operator_goal_series(best_segmento["OPERADOR"], selected_months_count(resultados_segmento))
+    best_segmento["meta_individual"] = operator_goal_series(best_segmento["OPERADOR"], selected_months(resultados_segmento))
     best_segmento["pct_quebra"] = safe_div(best_segmento["valor_quebra"], best_segmento["meta_individual"])
     best_segmento["recuperacao"] = safe_div(best_segmento["valor_pago"], best_segmento["valor_negociado"])
     best_segmento = best_segmento.sort_values(["SEGMENTO_DPD", "valor_pago", "tx_pagamento"], ascending=[True, False, False]).groupby("SEGMENTO_DPD", observed=True).head(3)
@@ -4547,7 +4601,7 @@ if selected_view == "Região":
     )
     best_regiao["efetividade_pagamento"] = safe_div(best_regiao["pagamentos"], best_regiao["pagamentos"] + best_regiao["acordos_nao_pagou"])
     best_regiao["valor_quebra"] = best_regiao["valor_nao_pagou"]
-    best_regiao["meta_individual"] = operator_goal_series(best_regiao["OPERADOR"], selected_months_count(resultados))
+    best_regiao["meta_individual"] = operator_goal_series(best_regiao["OPERADOR"], selected_months(resultados))
     best_regiao["pct_quebra"] = safe_div(best_regiao["valor_quebra"], best_regiao["meta_individual"])
     best_regiao["recuperacao"] = safe_div(best_regiao["valor_pago"], best_regiao["valor_negociado"])
     best_regiao = best_regiao.sort_values(["REGIÃO", "valor_pago", "recuperacao"], ascending=[True, False, False]).groupby("REGIÃO", observed=True).head(3)
@@ -4572,7 +4626,7 @@ if selected_view == "Matriz":
     matrix["tx_pagamento"] = safe_div(matrix["pagamentos"], matrix["acordos"])
     matrix["efetividade_pagamento"] = safe_div(matrix["pagamentos"], matrix["pagamentos"] + matrix["acordos_nao_pagou"])
     matrix["valor_quebra"] = matrix["valor_nao_pagou"]
-    matrix["meta_individual"] = operator_goal_series(matrix["OPERADOR"], selected_months_count(resultados))
+    matrix["meta_individual"] = operator_goal_series(matrix["OPERADOR"], selected_months(resultados))
     matrix["pct_quebra"] = safe_div(matrix["valor_quebra"], matrix["meta_individual"])
     matrix["recuperacao"] = safe_div(matrix["valor_pago"], matrix["valor_negociado"])
 
@@ -4624,14 +4678,21 @@ if selected_view == "Matriz":
 
 if selected_view == "Metas":
     st.subheader("Metas e quartis de atingimento")
-    special_goals_text = ", ".join(
-        f"{format_operator_label(operator)}: {money_fmt(goal)}"
-        for operator, goal in SPECIAL_OPERATOR_GOALS.items()
-    )
+    meses_caption = list(dict.fromkeys(selected_months(resultados))) or ["Padrão"]
+    goal_plan_texts = []
+    for mes_caption in meses_caption:
+        plan = operator_goal_plan(mes_caption)
+        special_goals_text = ", ".join(
+            f"{format_operator_label(operator)}: {money_fmt(goal)}"
+            for operator, goal in plan["special"].items()
+        )
+        goal_plan_texts.append(
+            f"{mes_caption.title()}: regular {money_fmt(plan['regular_goal'])} "
+            f"({len(plan['regular'])} negociadores); especiais: {special_goals_text or 'nenhuma'}"
+        )
     st.caption(
-        "Metas geral e regionais lidas da aba METAS para os meses selecionados, sem substituir por outro mês. "
-        f"Metas individuais mantidas na configuração: regular {money_fmt(REGULAR_OPERATOR_GOAL)}; "
-        f"especiais: {special_goals_text or 'nenhuma'}."
+        "Metas geral e regionais lidas da aba METAS para os meses selecionados. "
+        "Metas individuais da configuração por mês — " + " | ".join(goal_plan_texts) + "."
     )
 
     metas_df, meses_meta, meta_geral = build_meta_analysis(operador_df, resultados, operadores_filtrados)

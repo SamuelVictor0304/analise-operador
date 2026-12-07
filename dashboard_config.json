@@ -14,7 +14,34 @@
     "mauricio.oliveira",
     "max.silva1"
   ],
+  "monthly_operator_goals": {
+    "DEZEMBRO": {
+      "regular_operator_goal": 180000,
+      "special_operator_goals": {
+        "giovanna.miranda": 400000,
+        "ana.karolina.oliveira": 400000
+      },
+      "regular_meta_operators": [
+        "marilene.feitosa",
+        "mauricio.oliveira",
+        "erick.rafael",
+        "victor.lima",
+        "thiago.torres",
+        "helen.maria",
+        "rhonne.lima",
+        "adauto.vieira",
+        "natanielma"
+      ]
+    }
+  },
   "preferred_result_month": "DEZEMBRO",
+  "region_goal_overrides": {
+    "DEZEMBRO": {
+      "CENTRO-OESTE": 803438,
+      "SUDESTE": 669634,
+      "SUL": 405588
+    }
+  },
   "minimum_score_base": {
     "clientes": 10,
     "cpcs": 5,
