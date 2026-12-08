@@ -2593,6 +2593,7 @@ def meta_gauge(
     open_today_rows=None,
     paid_today_rows=None,
     title="Recebimento Total",
+    region_df=None,
 ):
     value = 0 if pd.isna(value) else float(value)
     target = 0 if pd.isna(target) else float(target)
@@ -2647,6 +2648,27 @@ def meta_gauge(
                 f'<div class="meta-tooltip__row"><span>{escape(cliente)}</span><span>{escape(operador)}</span><strong>{escape(valor)}</strong></div>'
             )
         paid_today_html = "".join(items)
+
+    region_cards = []
+    if region_df is not None and not region_df.empty:
+        region_rows = region_df.set_index("REGIAO_KEY")
+        for key, label in [("SUDESTE", "Sudeste"), ("CENTRO-OESTE", "Centro-Oeste"), ("SUL", "Sul")]:
+            if key not in region_rows.index:
+                continue
+            row = region_rows.loc[key]
+            region_pct = 0 if pd.isna(row["pct_meta_regiao"]) else float(row["pct_meta_regiao"])
+            bar_pct = min(max(region_pct, 0), 1) * 100
+            region_color = meta_progress_color(region_pct)
+            # Sem quebras de linha: linha em branco encerraria o bloco HTML do st.markdown.
+            region_cards.append(
+                '<div class="meta-region">'
+                f'<div class="meta-region__label">{escape(label)}</div>'
+                f'<div class="meta-region__pct" style="color:{region_color};">{escape(pct_fmt(region_pct))}</div>'
+                f'<div class="meta-region__bar"><div style="width:{bar_pct:.1f}%;background:{region_color};"></div></div>'
+                f'<div class="meta-region__sub">{escape(money_fmt(row["valor_pago"]))} / {escape(money_fmt(row["meta_regiao"]))}</div>'
+                '</div>'
+            )
+    region_html = f'<div class="meta-regions">{"".join(region_cards)}</div>' if region_cards else ""
 
     cx, cy, radius = 320, 230, 185
     bg_path = gauge_path(cx, cy, radius, 0, 1)
@@ -2765,6 +2787,47 @@ def meta_gauge(
             color: rgba(255,255,255,.78);
             font-size: .8rem;
         }}
+        .meta-regions {{
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+            margin-top: 10px;
+        }}
+        .meta-region {{
+            border: 1px solid rgba(125, 211, 252, .24);
+            border-radius: 7px;
+            background: rgba(2, 47, 63, .72);
+            padding: 9px 10px;
+            text-align: center;
+            color: #f8fafc;
+        }}
+        .meta-region__label {{
+            color: rgba(255,255,255,.86);
+            font-size: .82rem;
+            font-weight: 800;
+            text-transform: uppercase;
+        }}
+        .meta-region__pct {{
+            margin: 4px 0 6px;
+            font-size: 1.45rem;
+            font-weight: 800;
+            line-height: 1.1;
+        }}
+        .meta-region__bar {{
+            height: 6px;
+            border-radius: 3px;
+            background: rgba(255,255,255,.14);
+            overflow: hidden;
+        }}
+        .meta-region__bar div {{
+            height: 100%;
+        }}
+        .meta-region__sub {{
+            margin-top: 6px;
+            color: rgba(255,255,255,.78);
+            font-size: .76rem;
+            font-weight: 700;
+        }}
         </style>
         <div style="border:1px solid rgba(47,111,115,.55);border-radius:8px;padding:12px 14px;background:rgba(15,23,42,.10);max-width:1120px;margin:12px auto 18px;">
             <div style="display:grid;grid-template-columns:minmax(0, 1fr) auto;gap:18px;align-items:start;">
@@ -2782,6 +2845,7 @@ def meta_gauge(
                         <text x="118" y="274" fill="rgba(255,255,255,.72)" font-size="15">{escape(money_fmt(0))}</text>
                         <text x="466" y="274" fill="rgba(255,255,255,.72)" font-size="15">{escape(money_fmt(target))}</text>
                     </svg>
+                    {region_html}
                 </div>
                 <div class="meta-panel__side">
                     <div class="meta-panel__card">
@@ -4798,6 +4862,7 @@ if selected_view == "Metas":
             if metas_quebras_validas else "Percentual indisponível: falta meta positiva para algum mês selecionado.",
         )
 
+    region_meta_df = build_region_goal_map(meses_meta, resultados)
     meta_gauge(
         recebido_meta_geral,
         meta_geral,
@@ -4817,9 +4882,9 @@ if selected_view == "Metas":
         dias_uteis_restantes,
         abertos_hoje,
         recebidos_hoje,
+        region_df=region_meta_df,
     )
 
-    region_meta_df = build_region_goal_map(meses_meta, resultados)
     st.caption(
         f"Metas regionais da aba METAS para {meses_texto}. "
         "Recebimentos do período selecionado, respeitando os filtros ativos."
