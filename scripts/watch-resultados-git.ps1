@@ -90,10 +90,35 @@ function Invoke-Git {
     return $output
 }
 
+$script:LastSyncWarning = $null
+$script:LastSyncWarnTime = [DateTime]::MinValue
+
+function Write-SyncWarning {
+    param([string]$Message)
+    $now = Get-Date
+    if ($Message -eq $script:LastSyncWarning -and ($now - $script:LastSyncWarnTime).TotalSeconds -lt 60) { return }
+    $script:LastSyncWarning = $Message
+    $script:LastSyncWarnTime = $now
+    Write-Log $Message
+}
+
+function Test-DestinationLocked {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $s = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $s.Close()
+        return $false
+    } catch { return $true }
+}
+
 function Sync-FromSource {
     if ($SkipSync) { return }
     $destPath = Join-Path $RepoPath $FileName
-    if (-not (Test-Path -LiteralPath $SourcePath)) { return }
+    if (-not (Test-Path -LiteralPath $SourcePath)) {
+        Write-SyncWarning "Sync: origem indisponivel em '$SourcePath'."
+        return
+    }
     $src = Get-Item -LiteralPath $SourcePath
     $destExists = Test-Path -LiteralPath $destPath
     if ($destExists) {
@@ -101,11 +126,11 @@ function Sync-FromSource {
         if ($src.Length -eq $dst.Length -and $src.LastWriteTimeUtc -eq $dst.LastWriteTimeUtc) { return }
         if ($src.LastWriteTimeUtc -lt $dst.LastWriteTimeUtc) { return }
     }
-    # Confirma estabilidade da origem antes de copiar.
+    # Confirma estabilidade da origem antes de copiar (evita pegar arquivo em gravacao).
     $lastLen = -1; $lastWrite = $null; $stable = 0
     $deadline = (Get-Date).AddSeconds(30)
     while ($stable -lt 2) {
-        if ((Get-Date) -gt $deadline) { Write-Log "Sync adiado: origem instavel."; return }
+        if ((Get-Date) -gt $deadline) { Write-SyncWarning "Sync adiado: origem instavel (em gravacao)."; return }
         $item = Get-Item -LiteralPath $SourcePath -ErrorAction SilentlyContinue
         if (-not $item) { Start-Sleep -Seconds 1; continue }
         $canRead = $false
@@ -117,15 +142,17 @@ function Sync-FromSource {
         else { $stable = 0; $lastLen = $item.Length; $lastWrite = $item.LastWriteTimeUtc }
         Start-Sleep -Seconds 1
     }
-    $tempDest = "$destPath.synctmp"
+    if (Test-DestinationLocked -Path $destPath) {
+        Write-SyncWarning "Sync bloqueado: a copia LOCAL '$destPath' esta aberta no Excel. Feche o arquivo local (do repo) para liberar a atualizacao automatica. A planilha do servidor pode continuar aberta normalmente."
+        return
+    }
     try {
-        Copy-Item -LiteralPath $SourcePath -Destination $tempDest -Force
-        (Get-Item -LiteralPath $tempDest).LastWriteTimeUtc = $src.LastWriteTimeUtc
-        Move-Item -LiteralPath $tempDest -Destination $destPath -Force
+        Copy-Item -LiteralPath $SourcePath -Destination $destPath -Force
+        (Get-Item -LiteralPath $destPath).LastWriteTimeUtc = $src.LastWriteTimeUtc
+        $script:LastSyncWarning = $null
         Write-Log "Planilha sincronizada da origem ($($src.Length) bytes, LastWriteUtc=$($src.LastWriteTimeUtc))."
     } catch {
-        if (Test-Path -LiteralPath $tempDest) { Remove-Item -LiteralPath $tempDest -Force -ErrorAction SilentlyContinue }
-        Write-Log "Sync falhou: $($_.Exception.Message)"
+        Write-SyncWarning "Sync falhou: $($_.Exception.Message)"
     }
 }
 
