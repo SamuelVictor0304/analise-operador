@@ -5,6 +5,8 @@ param(
     [string]$Branch = "main",
     [int]$PollSeconds = 10,
     [string]$LogFile = "",
+    [string]$SourcePath = "X:\SERVER_ANTIGO\SETOR DE COBRAN$([char]199)A\BASE DE DADOS\RESULTADOS ANUAIS\NOVA BASE RESULTADOS 2026.xlsm",
+    [switch]$SkipSync,
     [switch]$RunOnce,
     [switch]$QuietWhenClean
 )
@@ -88,8 +90,21 @@ function Invoke-Git {
     return $output
 }
 
+function Sync-FromSource {
+    if ($SkipSync) { return }
+    $syncScript = Join-Path $RepoPath "scripts\sync-base-resultados.ps1"
+    if (-not (Test-Path -LiteralPath $syncScript)) { return }
+    $destPath = Join-Path $RepoPath $FileName
+    try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $syncScript -SourcePath $SourcePath -DestPath $destPath -LogFile $LogFile -Quiet | Out-Null
+    } catch {
+        Write-Log "Sync falhou: $($_.Exception.Message)"
+    }
+}
+
 function Commit-Resultados {
     Set-Location -LiteralPath $RepoPath
+    Sync-FromSource
     $targetPath = Join-Path $RepoPath $FileName
 
     foreach ($operation in @('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD')) {
