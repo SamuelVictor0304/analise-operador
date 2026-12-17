@@ -92,12 +92,39 @@ function Invoke-Git {
 
 function Sync-FromSource {
     if ($SkipSync) { return }
-    $syncScript = Join-Path $RepoPath "scripts\sync-base-resultados.ps1"
-    if (-not (Test-Path -LiteralPath $syncScript)) { return }
     $destPath = Join-Path $RepoPath $FileName
+    if (-not (Test-Path -LiteralPath $SourcePath)) { return }
+    $src = Get-Item -LiteralPath $SourcePath
+    $destExists = Test-Path -LiteralPath $destPath
+    if ($destExists) {
+        $dst = Get-Item -LiteralPath $destPath
+        if ($src.Length -eq $dst.Length -and $src.LastWriteTimeUtc -eq $dst.LastWriteTimeUtc) { return }
+        if ($src.LastWriteTimeUtc -lt $dst.LastWriteTimeUtc) { return }
+    }
+    # Confirma estabilidade da origem antes de copiar.
+    $lastLen = -1; $lastWrite = $null; $stable = 0
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($stable -lt 2) {
+        if ((Get-Date) -gt $deadline) { Write-Log "Sync adiado: origem instavel."; return }
+        $item = Get-Item -LiteralPath $SourcePath -ErrorAction SilentlyContinue
+        if (-not $item) { Start-Sleep -Seconds 1; continue }
+        $canRead = $false
+        try {
+            $s = [System.IO.File]::Open($SourcePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $s.Close(); $canRead = $true
+        } catch { $canRead = $false }
+        if ($canRead -and $item.Length -eq $lastLen -and $item.LastWriteTimeUtc -eq $lastWrite) { $stable += 1 }
+        else { $stable = 0; $lastLen = $item.Length; $lastWrite = $item.LastWriteTimeUtc }
+        Start-Sleep -Seconds 1
+    }
+    $tempDest = "$destPath.synctmp"
     try {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $syncScript -SourcePath $SourcePath -DestPath $destPath -LogFile $LogFile -Quiet | Out-Null
+        Copy-Item -LiteralPath $SourcePath -Destination $tempDest -Force
+        (Get-Item -LiteralPath $tempDest).LastWriteTimeUtc = $src.LastWriteTimeUtc
+        Move-Item -LiteralPath $tempDest -Destination $destPath -Force
+        Write-Log "Planilha sincronizada da origem ($($src.Length) bytes, LastWriteUtc=$($src.LastWriteTimeUtc))."
     } catch {
+        if (Test-Path -LiteralPath $tempDest) { Remove-Item -LiteralPath $tempDest -Force -ErrorAction SilentlyContinue }
         Write-Log "Sync falhou: $($_.Exception.Message)"
     }
 }
